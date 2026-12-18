@@ -69,20 +69,24 @@ def _llm_translate(texts):
         with urllib.request.urlopen(req, timeout=120) as r:
             data = json.loads(r.read().decode("utf-8"))
         content = data["choices"][0]["message"]["content"]
+        # 按 [n] 标记切分整段内容（译文可能含换行，逐行解析会丢行）
+        import re as _re
+        parts = _re.split(r"\s*\[(\d+)\]\s*", "\n" + content)
+        # parts 形如 ['', '0', '译文0...', '1', '译文1...']，成对取
         out = {}
-        for line in content.split("\n"):
-            m = re.match(r"\s*\[(\d+)\]\s*(.+)", line)
-            if m:
-                idx = int(m.group(1))
-                if 0 <= idx < len(texts):
-                    out[texts[idx]] = m.group(2).strip()
-        # 补漏行的
-        if len(out) < len(texts):
-            rest = re.split(r"\[\d+\]", content)
-            for i, seg in enumerate(rest):
-                seg = seg.strip()
-                if i < len(texts) and seg and texts[i] not in out:
-                    out[texts[i]] = seg
+        for i in range(1, len(parts) - 1, 2):
+            try:
+                idx = int(parts[i])
+                seg = parts[i + 1].strip()
+                if 0 <= idx < len(texts) and seg:
+                    out[texts[idx]] = seg
+            except ValueError:
+                continue
+        # 兜底：没有任何 [n] 标记时，把整段输出当作第一条的译文
+        if not out and len(texts) == 1:
+            seg = content.strip()
+            if seg:
+                out[texts[0]] = seg
         return out
     except Exception as e:
         print("LLM translate failed:", e)
