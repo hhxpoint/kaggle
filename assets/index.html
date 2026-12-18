@@ -34,6 +34,8 @@ button:disabled{opacity:.5;cursor:default}
 .tag{font-size:11.5px;background:var(--card2);border:1px solid var(--border);border-radius:20px;padding:2px 10px;color:var(--muted)}
 .tag.money{color:var(--ok);border-color:var(--ok)}
 .tag.entered{color:var(--accent);border-color:var(--accent)}
+.tag.urgent{color:var(--warn);border-color:var(--warn)}
+.tag.danger{color:var(--bad);border-color:var(--bad)}
 .dl{display:flex;justify-content:space-between;color:var(--muted);font-size:12px}
 .loading,.empty{color:var(--muted);text-align:center;padding:60px 0}
 .spin{display:inline-block;width:18px;height:18px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:sp 1s linear infinite;vertical-align:-4px;margin-right:8px}
@@ -76,6 +78,19 @@ md{white-space:pre-wrap}
 .topics a{color:var(--text);text-decoration:none}
 .topics a:hover{color:var(--accent)}
 .topics .info{color:var(--muted);font-size:12px;white-space:nowrap}
+/* notebook 卡片 */
+.kern{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:14px;cursor:pointer}
+.kern:hover{border-color:var(--accent)}
+.kern h4{font-size:14px;font-weight:600;margin-bottom:4px}
+.kern .kmeta{color:var(--muted);font-size:12px}
+.kern .votes{color:var(--warn);font-size:13px;white-space:nowrap;font-weight:600}
+/* 代码查看 */
+.codebox{background:#121826;border:1px solid var(--border);border-radius:10px;padding:16px;max-width:900px;overflow:auto;max-height:70vh;font:12.5px/1.7 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:break-word}
+/* 进度条 */
+.prog{height:8px;background:var(--card2);border-radius:6px;overflow:hidden;margin-top:8px}
+.prog>i{display:block;height:100%;background:var(--accent);border-radius:6px;transition:width .3s}
+/* 通知角标 */
+.badge{display:inline-block;min-width:18px;height:18px;background:var(--bad);color:#fff;border-radius:10px;font-size:11px;line-height:18px;text-align:center;padding:0 5px;margin-left:6px}
 </style>
 </head>
 <body>
@@ -84,7 +99,7 @@ md{white-space:pre-wrap}
   <div class="logo">Kaggle <span>中文伴侣</span></div>
   <nav id="nav">
     <a data-view="competitions" class="active">比赛广场</a>
-    <a data-view="entered">我的比赛</a>
+    <a data-view="entered" id="navEntered">我的比赛</a>
     <a data-view="settings">设置</a>
   </nav>
   <div class="side-note" id="llmNote">翻译引擎：检测中…</div>
@@ -95,24 +110,43 @@ md{white-space:pre-wrap}
 <script>
 window.onerror=(m,s,l)=>{document.title='JS错误:'+m+' @'+l};
 const $=s=>document.querySelector(s),main=$('#main');
-let state={view:'competitions',list:[],cur:null,tab:'overview',page:1};
+let state={view:'competitions',list:[],cur:null,tab:'overview',page:1,deadlineNote:0};
 const esc=t=>(t??'').toString().replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(msg,type=''){const t=$('#toast');t.textContent=msg;t.className='toast show '+type;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',3200)}
-async function api(method,...args){
-  const r=await fetch('/api/'+method,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(args.length===1&&typeof args[0]==='object'?args[0]:Object.fromEntries(['group','category','sort_by','page','search','ref','file_path','message','wait','texts','page_name','base_url','api_key','model'].map((k,i)=>[k,args[i]])))});
-  const d=await r.json();
-  if(d&&d.error){toast(d.error,'bad');throw new Error(d.error)}
-  return d;
+async function api(method,payload,timeoutMs=180000){
+  const ctl=new AbortController();
+  const timer=setTimeout(()=>ctl.abort(),timeoutMs);
+  try{
+    const r=await fetch('/api/'+method,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{}),signal:ctl.signal});
+    const d=await r.json();
+    if(d&&d.error){toast(d.error,'bad');throw new Error(d.error)}
+    return d;
+  }catch(e){
+    if(e.name==='AbortError'){toast('请求超时，请稍后重试','bad');throw new Error('timeout')}
+    throw e;
+  }finally{clearTimeout(timer)}
 }
-// ---------- 翻译缓存（前端内存 + 后端持久层） ----------
+// ---------- 翻译缓存 ----------
 const tcache=new Map();
 async function tr(texts){
   const todo=texts.filter(t=>t&&!tcache.has(t));
   if(todo.length){
-    const res=await api('trans_batch',{texts:todo});
-    for(const[k,v]of Object.entries(res))tcache.set(k,v);
+    try{
+      const res=await api('trans_batch',{texts:todo});
+      for(const[k,v]of Object.entries(res))tcache.set(k,v);
+    }catch(e){/* 翻译失败就用原文 */}
   }
   return texts.map(t=>t&&tcache.has(t)?tcache.get(t):t);
+}
+// ---------- 倒计时工具 ----------
+function fmtLeft(dl){
+  if(!dl)return '';
+  const diff=new Date(dl.replace(' ','T')).getTime()-Date.now();
+  if(diff<=0)return '<span class="tag danger">已截止</span>';
+  const d=diff/86400000,h=(diff%86400000)/3600000;
+  let txt=d>=1?`${Math.floor(d)} 天 ${Math.floor(h)} 小时`:`${Math.floor(h)} 小时 ${Math.floor((diff%3600000)/60000)} 分`;
+  const cls=d<1?'danger':(d<3?'urgent':'');
+  return cls?`<span class="tag ${cls}">剩 ${txt}</span>`:`<span class="tag">剩 ${txt}</span>`;
 }
 // ---------- 比赛列表 ----------
 const CATS={all:'全部',featured:'精选赛',research:'科研赛',playground:'练习赛',gettingStarted:'入门赛',recruitment:'招聘赛',masters:'大师赛'};
@@ -120,7 +154,7 @@ async function loadList(){
   main.innerHTML='<div class="loading"><span class="spin"></span>正在加载比赛列表…</div>';
   const g=state.view==='entered'?'entered':'general';
   let data;
-  try{data=await api('competitions',{group:g,category:$('#cat')?$('#cat').value:'all',sort_by:$('#sort')?$('#sort').value:'latestDeadline',page:state.page,search:$('#kw')?$('#kw').value.trim():''})}catch(e){main.innerHTML='<div class="empty">加载失败，请检查网络</div>';return}
+  try{data=await api('competitions',{group:g,category:$('#cat')?$('#cat').value:'all',sort_by:$('#sort')?$('#sort').value:'latestDeadline',page:state.page,search:$('#kw')?$('#kw').value.trim():''})}catch(e){main.innerHTML='<div class="empty">加载失败，请检查网络后点「刷新」重试</div>';return}
   state.list=data.items||[];
   const entered=state.view==='entered';
   let html=`<h1>${entered?'我的比赛':'比赛广场'}</h1><div class="sub">${data.cached?'（缓存数据，10 分钟自动刷新）':'已获取最新数据'} · 共 ${state.list.length} 场</div>`;
@@ -140,21 +174,20 @@ async function loadList(){
         <span class="tag">${esc(c.category)}</span>
         ${c.isKernelsOnly?'<span class="tag badge-code">代码赛</span>':''}
         ${c.userHasEntered?`<span class="tag entered">${c.userRank?'已参赛 #'+c.userRank:'已参赛'}</span>`:''}
+        ${fmtLeft(c.deadline)}
       </div>
-      <div class="dl"><span>👥 ${c.teamCount} 队</span><span>截止 ${esc((c.deadline||'').slice(0,10))}</span></div>
+      <div class="dl"><span>👥 ${c.teamCount} 队</span><span>截止 ${esc((c.deadline||'').slice(0,16))}</span></div>
     </div>`).join('')+'</div>';
   if(entered&&!state.list.length)html+='<div class="empty">还没有参加任何比赛，去「比赛广场」看看吧</div>';
   html+=`<div class="pager"><button class="ghost" id="prev">上一页</button><span style="color:var(--muted);padding:8px">第 ${state.page} 页</span><button class="ghost" id="next">下一页</button></div>`;
   main.innerHTML=html;
-  // 翻译标题和描述
-  tr(state.list.flatMap(c=>[c.title,c.description])).then(pairs=>{
+  tr(state.list.flatMap(c=>[c.title,c.description])).then(()=>{
     document.querySelectorAll('.comp').forEach(el=>{
       const c=state.list[+el.dataset.i];
-      el.querySelector('h3').textContent=c.title;
-      el.querySelector('p').textContent=c.description;
+      el.querySelector('h3').textContent=tcache.get(c.title)||c.title;
+      el.querySelector('p').textContent=tcache.get(c.description)||c.description;
     });
   });
-  // 事件
   if($('#cat')){$('#cat').onchange=()=>{state.page=1;$('#kw').value='';loadList()}}
   if($('#sort'))$('#sort').onchange=()=>{state.page=1;loadList()};
   if($('#go'))$('#go').onclick=()=>{state.page=1;loadList()};
@@ -165,29 +198,29 @@ async function loadList(){
   document.querySelectorAll('.comp').forEach(el=>el.onclick=()=>openDetail(state.list[+el.dataset.i]));
 }
 // ---------- 详情 ----------
-const TABS=[['overview','Overview 概述'],['evaluation','评估方式'],['data','数据说明'],['rules','规则'],['faq','FAQ'],['files','数据文件'],['leaderboard','排行榜'],['submissions','我的提交'],['topics','讨论区'],['submit','提交']];
+const TABS=[['overview','Overview 概述'],['evaluation','评估方式'],['data','数据说明'],['rules','规则'],['faq','FAQ'],['files','数据文件'],['leaderboard','排行榜'],['notebooks',' Notebook 代码'],['submissions','我的提交'],['topics','讨论区'],['submit','提交']];
 async function openDetail(c){
   state.cur=c;state.tab='overview';
   main.innerHTML=`<span class="back" id="back">← 返回列表</span>
     <div class="detail-head"><div><h1>${esc(c.title)}</h1><div class="sub" id="dsub">加载详情…</div></div>
-    <div class="meta">${c.reward&&c.reward!=='None'?`<span class="tag money">${esc(c.reward)}</span>`:''}<span class="tag">${esc(c.category)}</span>${c.isKernelsOnly?'<span class="tag badge-code">代码赛</span>':''}</div></div>
+    <div class="meta">${c.reward&&c.reward!=='None'?`<span class="tag money">${esc(c.reward)}</span>`:''}<span class="tag">${esc(c.category)}</span>${c.isKernelsOnly?'<span class="tag badge-code">代码赛</span>':''}${fmtLeft(c.deadline)}</div></div>
     <div class="tabs" id="tabs">${TABS.map(([k,v])=>`<button data-t="${k}">${v}</button>`).join('')}</div>
     <div id="tabbody"><div class="loading"><span class="spin"></span>加载正文…</div></div>`;
+  $('#dsub').textContent=`截止 ${esc((c.deadline||'').slice(0,16))} · ${c.teamCount} 队参与`+(c.evaluationMetric?` · 评估指标 ${esc(c.evaluationMetric)}`:'');
   $('#back').onclick=()=>{state.view==='entered'?loadEntered():loadList()};
-  document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{state.tab=b.dataset.t;document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('active'));b.classList.add('active');renderTab()});
-  document.querySelector(`#tabs button[data-t="overview"]`).classList.add('active');
-  // 翻译标题
-  tr([c.title]).then(([t])=>{const h=main.querySelector('h1');if(h)h.textContent=t});
+  document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{state.tab=b.dataset.t;renderTab()});
   renderTab();
+  tr([c.title]).then(([t])=>{const h=main.querySelector('h1');if(h)h.textContent=t});
 }
-function simpleDoc(text,loadingMsg){
+function simpleDoc(loadingMsg){
   return `<div class="doc">${loadingMsg?'<div class="loading"><span class="spin"></span>'+loadingMsg+'</div>':''}<md id="docbody"></md></div>`;
 }
 async function renderTab(){
   const c=state.cur,t=state.tab,body=$('#tabbody');
+  if(!body)return;
   document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('active',x.dataset.t===t));
   if(['overview','evaluation','data','rules','faq'].includes(t)){
-    body.innerHTML=simpleDoc('',`正在加载并翻译 ${t} 页面（首次较慢，之后秒开）…`);
+    body.innerHTML=simpleDoc(`正在加载并翻译 ${t} 页面（首次较慢，之后秒开）…`);
     try{
       const res=await api('trans_doc',{ref:c.ref,page_name:t});
       if(res.error){body.innerHTML='<div class="empty">'+esc(res.error)+'</div>';return}
@@ -200,30 +233,47 @@ async function renderTab(){
         $('#origbody').innerHTML=src?mdToHtml(src.content):'（无原文）';
         $('#origbody').style.display=$('#origbody').style.display==='none'?'block':'none';
       };
-    }catch(e){body.innerHTML='<div class="empty">加载失败</div>'}
+    }catch(e){body.innerHTML='<div class="empty">加载失败，请重试</div>'}
     return;
   }
   if(t==='files'){body.innerHTML='<div class="loading"><span class="spin"></span>加载文件列表…</div>';
     try{const res=await api('files',{ref:c.ref});const fs=res.files||[];
       if(!fs.length){body.innerHTML='<div class="empty">无公开数据文件</div>';return}
+      const total=fs.reduce((s,f)=>s+(f.size||0),0);
       body.innerHTML=`<table class="list"><tr><th>文件名</th><th>大小</th></tr>${fs.map(f=>`<tr><td>${esc(f.name)}</td><td>${fmtSize(f.size)}</td></tr>`).join('')}</table>
-      <div style="margin-top:14px"><button id="dl">下载数据到本机</button> <span id="dlinfo" style="color:var(--muted);font-size:12px">保存到 用户目录/kaggle-data/${esc(c.ref)}/</span></div>`;
-      $('#dl').onclick=async()=>{$('#dl').disabled=true;$('#dlinfo').textContent='下载中，大文件需要几分钟…';const r=await api('download_data',{ref:c.ref});if(r.ok){$('#dlinfo').textContent='完成！保存在 '+r.path}else $('#dlinfo').textContent=r.error||'下载失败';$('#dl').disabled=false};
-    }catch(e){body.innerHTML='<div class="empty">加载失败</div>'}
+      <div style="margin-top:14px;max-width:640px"><button id="dl">下载数据到本机</button> <span id="dlinfo" style="color:var(--muted);font-size:12px">共 ${fmtSize(total)}，保存到 用户目录/kaggle-data/${esc(c.ref)}/</span>
+      <div class="prog" id="dlprog" style="display:none"><i id="dlbar" style="width:0%"></i></div></div>`;
+      $('#dl').onclick=async()=>{
+        $('#dl').disabled=true;$('#dlprog').style.display='block';$('#dlbar').style.width='15%';
+        $('#dlinfo').textContent='任务已启动，后台下载中…';
+        try{await api('download_data',{ref:c.ref})}catch(e){}
+        // 轮询进度
+        const timer=setInterval(async()=>{
+          let st;
+          try{st=await api('download_status',{ref:c.ref},15000)}catch(e){return}
+          if(st.status==='running'){$('#dlbar').style.width=Math.min(90,(($('#dlbar').style.width||'0').replace('%','')|0)+5)+'%';$('#dlinfo').textContent=st.msg||'下载中…'}
+          else if(st.status==='done'){clearInterval(timer);$('#dlbar').style.width='100%';$('#dlinfo').textContent='✅ 完成！保存在 '+st.path;$('#dl').disabled=false;toast('数据下载完成','ok')}
+          else if(st.status==='error'){clearInterval(timer);$('#dlprog').style.display='none';$('#dlinfo').textContent='❌ '+st.msg;$('#dl').disabled=false}
+          else{clearInterval(timer);$('#dl').disabled=false}
+        },3000);
+      };
+    }catch(e){body.innerHTML='<div class="empty">加载失败，请重试</div>'}
     return;
   }
   if(t==='leaderboard'){body.innerHTML='<div class="loading"><span class="spin"></span>加载排行榜…</div>';
     try{const res=await api('leaderboard',{ref:c.ref});const rows=res.rows||[];
       if(!rows.length){body.innerHTML='<div class="empty">暂无榜单数据</div>';return}
       body.innerHTML=`<table class="list"><tr><th>#</th><th>队伍</th><th>得分</th></tr>${rows.map(r=>`<tr><td>${r.rank}</td><td>${esc(r.team)}</td><td class="score-hi">${esc(r.score)}</td></tr>`).join('')}</table>`;
-    }catch(e){body.innerHTML='<div class="empty">加载失败</div>'}
+    }catch(e){body.innerHTML='<div class="empty">加载失败，请重试</div>'}
     return;
   }
+  if(t==='notebooks'){loadNotebooks();return}
   if(t==='submissions'){body.innerHTML='<div class="loading"><span class="spin"></span>加载提交记录…</div>';
     try{const res=await api('submissions',{ref:c.ref});const subs=res.subs||[];
       if(!subs.length){body.innerHTML='<div class="empty">还没有提交记录。切到「提交」页交第一份吧</div>';return}
-      body.innerHTML=`<table class="list"><tr><th>时间</th><th>说明</th><th>状态</th><th>公开分</th><th>私有分</th></tr>${subs.map(s=>`<tr><td>${esc(s.date.slice(0,16))}</td><td>${esc(s.description)}</td><td>${esc(s.status)}</td><td class="score-hi">${esc(s.publicScore)}</td><td>${esc(s.privateScore)}</td></tr>`).join('')}</table>`;
-    }catch(e){body.innerHTML='<div class="empty">加载失败</div>'}
+      const statusZh={COMPLETE:'✅ 完成',PENDING:'⏳ 评分中',ERROR:'❌ 错误',FAILED:'❌ 失败',REJECTED:'❌ 被拒'};
+      body.innerHTML=`<table class="list"><tr><th>时间</th><th>说明</th><th>状态</th><th>公开分</th><th>私有分</th></tr>${subs.map(s=>`<tr><td>${esc(s.date.slice(0,16))}</td><td>${esc(s.description)}</td><td>${statusZh[s.status]||esc(s.status)}</td><td class="score-hi">${esc(s.publicScore)}</td><td>${esc(s.privateScore)}</td></tr>`).join('')}</table>`;
+    }catch(e){body.innerHTML='<div class="empty">加载失败，请重试</div>'}
     return;
   }
   if(t==='topics'){body.innerHTML='<div class="loading"><span class="spin"></span>加载讨论区…</div>';
@@ -233,7 +283,7 @@ async function renderTab(){
       const dict=await tr(titles);
       body.innerHTML=`<ul class="topics">${ts.map((x,i)=>`<li><div><a href="https://www.kaggle.com${esc(x.url)}" target="_blank">${esc(dict[i])}</a><div style="color:var(--muted);font-size:12px;margin-top:2px">原题：${esc(x.title)}</div></div><div class="info">💬 ${x.comments} · 👍 ${x.votes}<br>作者 ${esc(x.author)}</div></li>`).join('')}</ul>
       <div style="color:var(--muted);font-size:12px;margin-top:8px">点击标题在新窗口打开原帖（帖子正文暂不支持站内阅读）</div>`;
-    }catch(e){body.innerHTML='<div class="empty">加载失败</div>'}
+    }catch(e){body.innerHTML='<div class="empty">加载失败，请重试</div>'}
     return;
   }
   if(t==='submit'){
@@ -249,14 +299,18 @@ async function renderTab(){
       <div id="submitResult" style="color:var(--muted);font-size:12.5px"></div>
     </div>`;
     api('submit_limits',{ref:c.ref}).then(r=>{if(!r.error){$('#limToday').textContent=r.today;$('#limTotal').textContent=r.total;$('#limLeft').textContent=r.allowance}else{$('#limToday').textContent='-';$('#limLeft').textContent='-'}});
-    $('#pick').onclick=()=>{
-      const inp=document.createElement('input');inp.type='file';
-      inp.onchange=()=>{$('#filePath').value=inp.files[0]?inp.files[0].name:'';window._pickedPath=inp.files[0]?inp.files[0].path:''};
-      inp.click();
+    $('#pick').onclick=async()=>{
+      $('#pick').disabled=true;$('#pick').textContent='打开对话框…';
+      try{
+        const r=await api('pick_file',{},600000); // 对话框最长等 10 分钟
+        if(r.path){$('#filePath').value=r.path.split('\\').pop();window._pickedPath=r.path}
+      }catch(e){}
+      $('#pick').disabled=false;$('#pick').textContent='选择文件';
     };
     $('#doSubmit').onclick=async()=>{
       const fp=window._pickedPath,msg=$('#msg').value.trim()||'submission';
       if(!fp){toast('请先选择提交文件','bad');return}
+      if(!confirm('确认提交到 '+c.ref+' ？\n'+fp))return;
       $('#doSubmit').disabled=true;
       $('#submitResult').innerHTML='⏳ 上传中…';
       const wait=$('#waitScore').checked;
@@ -269,7 +323,7 @@ async function renderTab(){
             const subs=await api('submissions',{ref:c.ref});
             const s=(subs.subs||[])[0];
             if(s&&s.status==='COMPLETE'){$('#submitResult').innerHTML=`✅ 评分完成！公开榜得分：<b class="score-hi">${esc(s.publicScore)}</b>`;break}
-            if(s&&(s.status==='REJECTED'||s.status==='FAILED')){$('#submitResult').innerHTML='❌ 评分失败：'+esc(s.status);break}
+            if(s&&(s.status==='REJECTED'||s.status==='FAILED'||s.status==='ERROR')){$('#submitResult').innerHTML='❌ 评分失败：'+esc(s.status);break}
           }
           if($('#submitResult').innerHTML.includes('等待评分'))$('#submitResult').innerHTML='⏱ 仍在评分。请稍后到「我的提交」页查看';
         }else{
@@ -281,7 +335,46 @@ async function renderTab(){
     return;
   }
 }
-window._onSubmitDone=()=>{};
+// ---------- Notebook 代码 ----------
+async function loadNotebooks(page=1,search=''){
+  const c=state.cur,body=$('#tabbody');
+  body.innerHTML='<div class="loading"><span class="spin"></span>加载 Notebook 列表…</div>';
+  try{
+    const res=await api('kernels',{ref:c.ref,page,search});
+    const ks=res.items||[];
+    if(!ks.length){body.innerHTML='<div class="empty">该比赛暂无公开 Notebook</div>';return}
+    const titles=ks.map(k=>k.title);
+    const dict=await tr(titles);
+    body.innerHTML=`<div class="toolbar" style="max-width:640px"><input id="ksearch" placeholder="搜索 Notebook…" value="${esc(search)}"><button id="kgo">搜索</button></div>
+    <div class="sub">${res.cached?'（缓存）':'最新'} · 第 ${page} 页 · 按点赞排序</div>`+
+    ks.map((k,i)=>`<div class="kern" data-ref="${esc(k.ref)}">
+      <div><h4>${esc(dict[i])}</h4><div class="kmeta">原文：${esc(k.title)} · 作者 ${esc(k.author)} · ${k.language||'?'}</div></div>
+      <div style="display:flex;align-items:center;gap:12px"><span class="votes">👍 ${k.votes}</span><button class="ghost kview" data-ref="${esc(k.ref)}">查看代码</button></div>
+    </div>`).join('')+
+    `<div class="pager"><button class="ghost" id="kprev" ${page<=1?'disabled':''}>上一页</button><button class="ghost" id="knext">下一页</button></div>`;
+    $('#kgo').onclick=()=>loadNotebooks(1,$('#ksearch').value.trim());
+    $('#ksearch').onkeydown=e=>{if(e.key==='Enter')loadNotebooks(1,$('#ksearch').value.trim())};
+    $('#kprev').onclick=()=>loadNotebooks(page-1,search);
+    $('#knext').onclick=()=>loadNotebooks(page+1,search);
+    body.querySelectorAll('.kview').forEach(b=>b.onclick=e=>{e.stopPropagation();viewKernel(b.dataset.ref)});
+    body.querySelectorAll('.kern').forEach(el=>el.onclick=()=>viewKernel(el.dataset.ref));
+  }catch(e){body.innerHTML='<div class="empty">加载失败，请重试</div>'}
+}
+async function viewKernel(ref){
+  const body=$('#tabbody');
+  body.innerHTML=`<span class="back" id="kback">← 返回 Notebook 列表</span>
+    <div class="sub" style="margin-top:10px">${esc(ref)} · <a href="https://www.kaggle.com/code/${esc(ref)}" target="_blank" style="color:var(--accent)">在网页打开 ↗</a></div>
+    <div class="loading"><span class="spin"></span>拉取代码中…</div>`;
+  $('#kback').onclick=()=>loadNotebooks();
+  try{
+    const res=await api('kernel_pull',{ref},120000);
+    const langNote=res.isNotebook?'已把 Notebook 各 Cell 整理为可读文本（含输出摘要）':'源代码';
+    body.innerHTML=`<span class="back" id="kback">← 返回 Notebook 列表</span>
+      <div class="sub" style="margin-top:10px">${esc(ref)}（${langNote}） · <a href="https://www.kaggle.com/code/${esc(ref)}" target="_blank" style="color:var(--accent)">在网页打开 ↗</a></div>
+      <div class="codebox">${esc(res.code||'（空）')}</div>`;
+    $('#kback').onclick=()=>loadNotebooks();
+  }catch(e){body.innerHTML='<div class="empty">拉取失败，请重试</div>'}
+}
 // ---------- 设置 ----------
 async function loadSettings(){
   main.innerHTML=`<h1>设置</h1><div class="sub">翻译引擎配置（LLM 翻译质量最佳；不配置则使用术语表降级模式）</div>
@@ -291,9 +384,20 @@ async function loadSettings(){
     <div><label>模型名</label><input type="text" id="cfgModel" placeholder="gpt-4o-mini"></div>
     <button id="cfgSave">保存配置</button>
     <div id="cfgMsg" style="color:var(--muted);font-size:12px"></div>
+  </div>
+  <div class="form" style="margin-top:16px">
+    <div><label>截止提醒</label><div style="color:var(--text);font-size:13px;margin-top:4px" id="remStatus">检查中…</div>
+    <div style="color:var(--muted);font-size:12px;margin-top:4px">应用运行期间自动检查已参赛比赛：截止前 7 天 / 3 天 / 1 天各发一次 Windows 系统通知</div></div>
   </div>`;
   const st=await api('llm_status');
   $('#cfgMsg').textContent=st.configured?'✅ 当前已配置 LLM 翻译，长正文将自动中文化':'⚠️ 未配置 LLM，长正文仅做术语替换（仍可正常使用全部功能）';
+  try{
+    const dl=await api('entered_deadlines');
+    const upcoming=(dl.items||[]).filter(x=>x.deadlineTs>Date.now());
+    $('#remStatus').innerHTML=upcoming.length
+      ?`🔔 ${upcoming.length} 场进行中。最近：<b>${esc(upcoming[0].title)}</b>（${esc(upcoming[0].deadline.slice(0,16))}）`
+      :'✅ 当前没有进行中的比赛';
+  }catch(e){$('#remStatus').textContent='读取失败'}
   $('#cfgSave').onclick=async()=>{
     const base=$('#cfgBase').value.trim(),key=$('#cfgKey').value.trim(),model=$('#cfgModel').value.trim()||'gpt-4o-mini';
     if(!base||!key){toast('Base URL 和 API Key 都要填','bad');return}
@@ -304,6 +408,16 @@ async function loadSettings(){
 }
 async function checkLlm(){
   try{const st=await api('llm_status');$('#llmNote').textContent='翻译引擎：'+(st.configured?'LLM 中文化 ✓':'术语表模式');}catch(e){}
+}
+// ---------- 我的比赛角标 ----------
+async function refreshEnteredBadge(){
+  try{
+    const dl=await api('entered_deadlines');
+    const n=(dl.items||[]).filter(x=>x.deadlineTs>Date.now()&&x.deadlineTs-Date.now()<7*86400000).length;
+    const nav=$('#navEntered');
+    const old=nav.querySelector('.badge');if(old)old.remove();
+    if(n>0){const b=document.createElement('span');b.className='badge';b.textContent=n;nav.appendChild(b)}
+  }catch(e){}
 }
 // ---------- 工具 ----------
 function fmtSize(n){if(!n)return '-';const u=['B','KB','MB','GB'];let i=0;while(n>=1024&&i<3){n/=1024;i++}return n.toFixed(1)+' '+u[i]}
@@ -342,7 +456,7 @@ setInterval(()=>{
   const loading=!!document.querySelector('.loading:not([style*="none"])');
   document.title=`Kaggle 中文伴侣|cards=${cards}|loading=${loading}`;
 },2000);
-function boot(){checkLlm();loadList()}
+function boot(){checkLlm();refreshEnteredBadge();loadList()}
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
 else boot();
 </script>

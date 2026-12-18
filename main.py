@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
 """Kaggle 中文伴侣：内置 HTTP 服务 + Edge App 模式窗口
-(pywebview+WebView2 在部分环境初始化后不导航，故改用 Edge --app 稳妥方案)"""
+v2: Notebook 代码入口 / 异步下载 / Win32 文件对话框 / 截止提醒 / 单实例 / 日志"""
+import ctypes
 import json
 import os
 import sys
 import threading
 import time
+import urllib.request as ur
 import webbrowser
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "app"))
 
 import kaggle_backend as kb
+import reminder
 import translator
 from bottle import Bottle, request, response, static_file
 
@@ -58,12 +61,23 @@ def api(fn):
             return j(kb.competition_submissions(payload["ref"]))
         if fn == "topics":
             return j(kb.competition_topics(payload["ref"]))
+        if fn == "kernels":
+            return j(kb.kernels_list(payload["ref"], int(payload.get("page", 1)),
+                                     payload.get("sort_by", "voteCount"), payload.get("search", "")))
+        if fn == "kernel_pull":
+            return j(kb.kernel_pull(payload["ref"]))
         if fn == "download_data":
-            return j(kb.competition_download(payload["ref"]))
+            return j(kb.competition_download_start(payload["ref"], payload.get("dest_dir")))
+        if fn == "download_status":
+            return j(kb.download_status(payload["ref"]))
         if fn == "submit":
             return j(kb.competition_submit(payload["ref"], payload["file_path"], payload.get("message", "")))
         if fn == "submit_limits":
             return j(kb.submission_limits(payload["ref"]))
+        if fn == "entered_deadlines":
+            return j(kb.entered_deadlines())
+        if fn == "pick_file":
+            return j(pick_file_dialog())
         if fn == "trans_batch":
             texts = payload.get("texts", [])
             hit = kb.trans_get_batch(texts)
@@ -110,16 +124,89 @@ def api(fn):
             return j({"ok": True})
         return j({"error": "unknown api: " + fn})
     except Exception as e:
+        kb.log(f"api {fn} error: {e}")
         return j({"error": str(e)})
+
+
+# ---------------- Win32 原生文件选择对话框 ----------------
+
+def pick_file_dialog():
+    """调用 Windows 原生「打开文件」对话框，返回绝对路径。
+    浏览器 input[type=file] 拿不到真实路径（File.path 已不可用），故走 Win32。"""
+    try:
+        import win32gui
+    except ImportError:
+        # 没有 pywin32 时用 comdlg 兜底
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            buf.value = "\0" * 260
+            OFN = "\x00" * 0  # 占位
+            # GetOpenFileNameA/W 结构体较长，直接用 pywin32 不可时的简易方案：
+            import subprocess
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Add-Type -AssemblyName System.Windows.Forms;"
+                 "$f=New-Object System.Windows.Forms.OpenFileDialog;"
+                 "$f.Filter='提交文件 (*.csv;*.zip)|*.csv;*.zip|所有文件 (*.*)|*.*';"
+                 "[void]$f.ShowDialog();$f.FileName"],
+                capture_output=True, text=True, timeout=300, creationflags=0x08000000)
+            fp = (r.stdout or "").strip()
+            return {"path": fp if fp and os.path.exists(fp) else ""}
+        except Exception as e:
+            kb.log(f"pick_file fallback error: {e}")
+            return {"path": "", "error": str(e)}
+    try:
+        import win32con
+
+        def _proc(hwnd, msg, wparam, lparam):
+            return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+        # 简洁方案：用 GetOpenFileNameW via ctypes 直接构造 OPENFILENAMEW
+        # 这里用更稳的 pywin32 ChooseFile 封装不可用，改为 ctypes
+        raise NotImplementedError
+    except Exception:
+        pass
+    # ctypes 实现 OPENFILENAMEW
+    try:
+        hwnd = 0
+        OFN_ALLOWMULTISELECT = 0x200
+        buf = ctypes.create_unicode_buffer(1024 * 32)
+        class OPENFILENAMEW(ctypes.Structure):
+            _fields_ = [("lStructSize", ctypes.c_uint32), ("hwndOwner", ctypes.c_void_p),
+                        ("hInstance", ctypes.c_void_p), ("lpstrFilter", ctypes.c_wchar_p),
+                        ("lpstrCustomFilter", ctypes.c_wchar_p), ("nMaxCustomFilter", ctypes.c_uint32),
+                        ("nFilterIndex", ctypes.c_uint32), ("lpstrFile", ctypes.c_wchar_p),
+                        ("nMaxFile", ctypes.c_uint32), ("lpstrFileTitle", ctypes.c_wchar_p),
+                        ("nMaxFileTitle", ctypes.c_uint32), ("lpstrInitialDir", ctypes.c_wchar_p),
+                        ("lpstrTitle", ctypes.c_wchar_p), ("Flags", ctypes.c_uint32),
+                        ("nFileOffset", ctypes.c_uint16), ("nFileExtension", ctypes.c_uint16),
+                        ("lpstrDefExt", ctypes.c_wchar_p), ("lCustData", ctypes.c_void_p),
+                        ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", ctypes.c_wchar_p),
+                        ("pvReserved", ctypes.c_void_p), ("dwReserved", ctypes.c_uint32),
+                        ("FlagsEx", ctypes.c_uint32)]
+        ofn = OPENFILENAMEW()
+        ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+        ofn.hwndOwner = hwnd
+        ofn.lpstrFilter = "提交文件 (*.csv;*.zip)\0*.csv;*.zip\0所有文件 (*.*)\0*.*\0"
+        ofn.lpstrFile = ctypes.cast(buf, ctypes.c_wchar_p)
+        ofn.nMaxFile = len(buf)
+        ofn.Flags = 0x00080000 | 0x00000004  # OFN_EXPLORER | OFN_HIDEREADONLY
+        ok = ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
+        if ok:
+            return {"path": buf.value}
+        return {"path": ""}
+    except Exception as e:
+        kb.log(f"pick_file ctypes error: {e}")
+        return {"path": "", "error": str(e)}
 
 
 def open_app_window(url):
     """优先 Edge app 模式，失败则浏览器打开"""
     import subprocess
     candidates = [
-        r"C://Program Files (x86)//Microsoft//Edge//Application//msedge.exe",
-        r"C://Program Files//Microsoft//Edge//Application//msedge.exe",
-        r"C://Program Files (x86)//Microsoft//EdgeWebView//Application//msedgewebview2.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\msedgewebview2.exe",
     ]
     for exe in candidates:
         if os.path.exists(exe):
@@ -132,11 +219,43 @@ def open_app_window(url):
     webbrowser.open(url)
 
 
+def check_single_instance():
+    """单实例：如果已有实例占用端口，直接把窗口拉起来然后退出本进程"""
+    try:
+        ur.urlopen(f"http://127.0.0.1:{PORT}/index.html", timeout=1.5)
+        kb.log("already running, just reopen window")
+        print("检测到应用已在运行，直接唤起窗口。")
+        open_app_window(f"http://127.0.0.1:{PORT}/index.html")
+        sys.exit(0)
+    except Exception:
+        pass
+
+
+def start_server_thread():
+    """直接用标准库 ThreadingWSGIServer 起 bottle app：多线程，
+    防止文件对话框等阻塞请求卡死整个服务"""
+    from wsgiref.simple_server import WSGIServer, WSGIRequestHandler
+    from socketserver import ThreadingMixIn
+    import bottle
+
+    class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    class QuietHandler(WSGIRequestHandler):
+        def log_message(self, fmt, *args):
+            pass  # 静默访问日志，避免刷屏
+
+    httpd = ThreadingWSGIServer(("127.0.0.1", PORT), QuietHandler)
+    httpd.set_app(app)
+    httpd.serve_forever()
+
+
 def main():
-    t = threading.Thread(target=lambda: app.run(host="127.0.0.1", port=PORT, quiet=False), daemon=True)
+    check_single_instance()
+    t = threading.Thread(target=start_server_thread, daemon=True)
     t.start()
     # 等 server 就绪
-    import urllib.request as ur
     for _ in range(30):
         try:
             ur.urlopen(f"http://127.0.0.1:{PORT}/index.html", timeout=2)
@@ -146,6 +265,7 @@ def main():
     print(f"服务就绪: http://127.0.0.1:{PORT}")
     open_app_window(f"http://127.0.0.1:{PORT}/index.html")
     print("窗口已打开，Ctrl+C 退出（关闭此进程即退出应用）")
+    reminder.start_background()  # 截止提醒后台线程
     try:
         while True:
             time.sleep(3600)
